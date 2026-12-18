@@ -8,7 +8,7 @@ DISCOVERY_PORT = 45678
 HEARTBEAT_INTERVAL = 2.0
 
 # 超过该时间未收到心跳，判定设备离线（秒）
-PEER_TIMEOUT = 6.0
+PEER_TIMEOUT = 16.0
 
 # 发现报文中的类型标记，用于过滤无关 UDP 包
 MAGIC = "lan-share"

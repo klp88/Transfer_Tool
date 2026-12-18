@@ -5,9 +5,11 @@ app.py 会自动回退到 discovery.py 的 UDP 广播发现。
 """
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
+from http.client import HTTPConnection, HTTPException
 
 from zeroconf import ServiceBrowser, ServiceInfo, Zeroconf
 
@@ -19,8 +21,25 @@ SERVICE_TYPE = "_lanshare._tcp.local."
 # 记录存活时间（秒）：设短一点，设备离线后能较快被移除
 _TTL = 30
 
-# 安全兜底：超过该时间无更新也主动移除（mDNS 正常会通过 remove_service 通知）
-_PRUNE_SECONDS = 300
+# Bonjour 只在服务变化时通知应用。用接收服务确认设备是否仍可连接。
+_CHECK_INTERVAL = 8.0
+_CHECK_TIMEOUT = 2.0
+_MAX_MISSED_CHECKS = 3
+
+
+def _receiver_available(peer: dict) -> bool:
+    conn = HTTPConnection(peer["ip"], peer["port"], timeout=_CHECK_TIMEOUT)
+    try:
+        conn.request("GET", "/")
+        with conn.getresponse() as response:
+            if response.status != 200:
+                return False
+            info = json.loads(response.read(65536))
+            return isinstance(info, dict) and info.get("id") == peer["id"]
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        conn.close()
 
 
 def _info_ips(info) -> list[str]:
@@ -55,6 +74,7 @@ class MdnsDiscovery:
         self.ip = local_ip()
         self.peers: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self._stop_checks = threading.Event()
         self._zc: Zeroconf | None = None
         self._info: ServiceInfo | None = None
         self._browser: ServiceBrowser | None = None
@@ -75,11 +95,19 @@ class MdnsDiscovery:
             self._info = self._make_info()
             self._zc.register_service(self._info)
             self._browser = ServiceBrowser(self._zc, SERVICE_TYPE, self)
+            self._stop_checks = threading.Event()
+            threading.Thread(
+                target=self._check_peers,
+                args=(self._stop_checks,),
+                daemon=True,
+                name="mdns-check-peers",
+            ).start()
         except Exception:
             self.stop()
             raise
 
     def stop(self) -> None:
+        self._stop_checks.set()
         try:
             if self._zc is not None:
                 self._zc.close()
@@ -138,7 +166,7 @@ class MdnsDiscovery:
             return
         ip = self._pick_ip(info)
         port = int(info.port or 0)
-        if not ip or port <= 0:
+        if not ip or not 0 < port <= 65535:
             return
         with self._lock:
             self.peers[peer_id] = {
@@ -147,6 +175,7 @@ class MdnsDiscovery:
                 "ip": ip,
                 "port": port,
                 "last_seen": time.time(),
+                "missed_checks": 0,
             }
 
     @staticmethod
@@ -162,11 +191,25 @@ class MdnsDiscovery:
                 best, best_score = ip, sc
         return best
 
-    # ---- 查询 -------------------------------------------------------------
+    # ---- 在线状态 ---------------------------------------------------------
+    def _check_peers(self, stopped: threading.Event) -> None:
+        while not stopped.wait(_CHECK_INTERVAL):
+            with self._lock:
+                peers = list(self.peers.values())
+            for peer in peers:
+                if stopped.is_set():
+                    return
+                available = _receiver_available(peer)
+                with self._lock:
+                    if stopped.is_set() or self.peers.get(peer["id"]) is not peer:
+                        continue
+                    if available:
+                        peer["last_seen"] = time.time()
+                        peer["missed_checks"] = 0
+                    else:
+                        peer["missed_checks"] += 1
+
     def online_peers(self) -> list[dict]:
-        now = time.time()
         with self._lock:
-            stale = [pid for pid, p in self.peers.items() if now - p["last_seen"] > _PRUNE_SECONDS]
-            for pid in stale:
-                self.peers.pop(pid, None)
-            return sorted(self.peers.values(), key=lambda p: p["name"].lower())
+            online = [p.copy() for p in self.peers.values() if p["missed_checks"] < _MAX_MISSED_CHECKS]
+            return sorted(online, key=lambda p: p["name"].lower())

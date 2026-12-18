@@ -139,7 +139,7 @@ class Discovery:
         self.name = name
         self.http_port = http_port
         self.ip = local_ip()
-        self.peers: dict[str, dict] = {}  # id -> {id,name,ip,port,last_seen}
+        self.peers: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._running = False
         self._sock: socket.socket | None = None
@@ -227,14 +227,15 @@ class Discovery:
                     "ip": _pick_reachable(addr[0], msg.get("host")),
                     "port": int(msg.get("port") or 0),
                     "last_seen": time.time(),
+                    "last_heartbeat": time.monotonic(),
                 }
 
     # ---- 查询 -------------------------------------------------------------
     def online_peers(self) -> list[dict]:
         """返回最近在线的设备列表（已剔除超时设备），按名称排序。"""
-        now = time.time()
         with self._lock:
-            stale = [pid for pid, p in self.peers.items() if now - p["last_seen"] > PEER_TIMEOUT]
+            now = time.monotonic()
+            stale = [pid for pid, p in self.peers.items() if now - p["last_heartbeat"] > PEER_TIMEOUT]
             for pid in stale:
                 self.peers.pop(pid, None)
             return sorted(self.peers.values(), key=lambda p: p["name"].lower())
